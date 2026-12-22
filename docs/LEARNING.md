@@ -110,7 +110,7 @@ The five ways backtests lie, and where this repo stands on each:
 
 1. **Look-ahead bias.** The strategy uses information it couldn't have had yet. *Handled:* signals at today's close fill at tomorrow's open (`engine.py`).
 2. **Overfitting.** You tune settings until the past looks perfect, and the result is fitted to noise. *Handled by* `optimize`, which tunes on old data and tests on new.
-3. **Survivorship bias.** Your watchlist is today's winners. Nobody backtests the stocks that fell out of the Nifty. *Not handled:* this inflates every result here, buy & hold included. See it yourself: `python run.py compare WIPRO`, `INDUSINDBK` and `HEROMOTOCO` all left the Nifty 50 in the last year and aren't in `nifty50.txt`.
+3. **Survivorship bias.** Your watchlist is today's winners. Nobody backtests the stocks that fell out of the Nifty. *Handled only in* `python run.py strategies` *and* `walkforward`, which use the index as it was on each day. Everywhere else it inflates every result, buy & hold included. In our test it turned a 5% a year strategy into a 19% one. See it yourself: `python run.py compare WIPRO`, `INDUSINDBK` and `HEROMOTOCO` all left the Nifty 50 in the last year and aren't in `nifty50.txt`.
 4. **Ignoring costs and taxes.** *Costs handled; taxes not.*
 5. **Data snooping.** You try 50 ideas and keep the best one. Even with a test set, one of them will look great by luck. *Defence:* decide what you'll test before you look, and write it in your journal.
 

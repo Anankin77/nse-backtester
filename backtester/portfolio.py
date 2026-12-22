@@ -17,6 +17,9 @@ On a rebalance day:
      cash left and by the total exposure limit.
   5. A stock with no price bar that day cannot be traded and is left as it is.
 
+Whole shares are counted at the price really paid that day (`Traded` column), not the
+adjusted chart price. At the end, holdings are valued after the cost of selling them.
+
 Costs: percentage charges on every fill, plus the flat DP charge once per scrip
 per day it is sold (costs.py). Uninvested money sits in cash and earns 0%.
 """
@@ -29,7 +32,8 @@ import numpy as np
 import pandas as pd
 
 from .costs import DELIVERY, CostModel
-from .metrics import RISK_FREE, TRADING_DAYS, max_drawdown
+from .engine import share_units
+from .metrics import RISK_FREE, TRADING_DAYS, max_drawdown, years_between
 
 TRADE_COLUMNS = ["date", "ticker", "side", "shares", "price", "value", "charges"]
 
@@ -47,6 +51,10 @@ class PortfolioResult:
     stats: dict = field(default_factory=dict)
 
 
+def _count(shares: float) -> int:
+    return int(round(shares))
+
+
 def panel(data: dict[str, pd.DataFrame], column: str, calendar: pd.DatetimeIndex | None = None) -> pd.DataFrame:
     """One column (e.g. 'Close') of every stock side by side, on a shared calendar. Gaps stay NaN."""
     out = pd.DataFrame({t: df[column] for t, df in data.items()})
@@ -54,7 +62,7 @@ def panel(data: dict[str, pd.DataFrame], column: str, calendar: pd.DatetimeIndex
 
 
 def stats(equity: pd.Series, returns: pd.Series, capital: float, risk_free: float = RISK_FREE) -> dict:
-    years = max(len(equity) / TRADING_DAYS, 1e-9)
+    years = years_between(equity.index)
     total = equity.iloc[-1] / capital - 1
     sd = returns.std()
     return {
@@ -69,7 +77,8 @@ def stats(equity: pd.Series, returns: pd.Series, capital: float, risk_free: floa
 def run_portfolio(data: dict[str, pd.DataFrame], targets: pd.DataFrame, capital: float = 100_000,
                   costs: CostModel = DELIVERY, max_weight: float = 0.40, max_exposure: float = 1.0,
                   band: float = 0.20, start=None, end=None, priority: pd.DataFrame | None = None,
-                  calendar: pd.DatetimeIndex | None = None, name: str = "portfolio") -> PortfolioResult:
+                  calendar: pd.DatetimeIndex | None = None, name: str = "portfolio",
+                  close_out: bool = True) -> PortfolioResult:
     """Simulate `targets` (rows = decision dates at the close, columns = tickers,
     values = wanted fraction of equity, 0 = don't hold) from `start` to `end`.
 
@@ -88,6 +97,8 @@ def run_portfolio(data: dict[str, pd.DataFrame], targets: pd.DataFrame, capital:
 
     opens = panel({t: data[t] for t in tickers}, "Open", calendar)
     closes = panel({t: data[t] for t in tickers}, "Close", calendar)
+    units = pd.DataFrame({t: pd.Series(share_units(data[t]), index=data[t].index) for t in tickers}).reindex(calendar)
+    one = units.ffill().loc[days].to_numpy(dtype=float)         # chart units in one real share
     o = opens.loc[days].to_numpy(dtype=float)
     c = closes.ffill().loc[days].to_numpy(dtype=float)          # value untraded days at the last close
     prev_c = closes.ffill().shift(1).loc[days].to_numpy(dtype=float)
@@ -121,10 +132,11 @@ def run_portfolio(data: dict[str, pd.DataFrame], targets: pd.DataFrame, capital:
                 px = o[i, j]
                 if not np.isfinite(px) or px <= 0:
                     continue                                   # no bar: can't trade it today
-                unit = px * (1 + costs.buy)
-                q = math.floor(w[j] * eq / unit + 1e-9) if w[j] > 0 else 0
-                if q == 0 and w[j] > 0 and unit <= max_weight * eq:
+                k = one[i, j]
+                q = costs.affordable(w[j] * eq, px * k) if w[j] > 0 else 0
+                if q == 0 and w[j] > 0 and costs.buy_cost(px * k) <= max_weight * eq:
                     q = 1
+                q *= k
                 if shares[j] > 0 and q > 0 and abs(q - shares[j]) * px < band * w[j] * eq:
                     q = shares[j]
                 want[j] = q
@@ -134,36 +146,44 @@ def run_portfolio(data: dict[str, pd.DataFrame], targets: pd.DataFrame, capital:
                 got = costs.sell_proceeds(q * px)
                 cash += got
                 shares[j] = want[j]
-                log.append((day, tickers[j], "sell", int(q), px, q * px, q * px - got))
+                log.append((day, tickers[j], "sell", _count(q / one[i, j]), px * one[i, j], q * px, q * px - got))
             for j in order_of.get(day, range(m)):              # then buys, best-ranked first
                 if want[j] <= shares[j]:
                     continue
-                px = o[i, j]
-                unit = px * (1 + costs.buy)
+                k = one[i, j]
+                px = o[i, j] * k                               # rupees for one real share
                 invested = float(np.nansum(shares * mark))
                 room = max_exposure * eq - invested
-                q = min(want[j] - shares[j], math.floor(cash / unit + 1e-9), math.floor(room / px + 1e-9))
+                q = min(math.floor((want[j] - shares[j]) / k + 1e-9), costs.affordable(cash, px),
+                        math.floor(room / px + 1e-9))
                 if q > 0:
-                    cash -= q * unit
-                    shares[j] += q
-                    log.append((day, tickers[j], "buy", int(q), px, q * px, q * (unit - px)))
+                    cost = costs.buy_cost(q * px)
+                    cash -= cost
+                    shares[j] += q * k
+                    log.append((day, tickers[j], "buy", q, px, q * px, cost - q * px))
 
         held = float(np.nansum(shares * c[i]))
         equity[i] = cash + held
         exposure[i] = held / equity[i] if equity[i] > 0 else 0.0
+
+    closing = 0.0
+    if close_out:
+        for j in np.flatnonzero(shares > 0):
+            closing += shares[j] * c[-1, j] - costs.sell_proceeds(shares[j] * c[-1, j])
+        equity[-1] -= closing
 
     eq_s = pd.Series(equity, index=days)
     rets = eq_s.pct_change()
     rets.iloc[0] = eq_s.iloc[0] / capital - 1
     res = PortfolioResult(name, eq_s, rets, pd.Series(exposure, index=days),
                           pd.DataFrame(log, columns=TRADE_COLUMNS),
-                          {t: int(s) for t, s in zip(tickers, shares) if s > 0}, cash, float(capital))
+                          {t: _count(s / k) for t, s, k in zip(tickers, shares, one[-1]) if s > 0}, cash, float(capital))
     res.stats = stats(eq_s, rets, capital)
     sells = res.trades[res.trades["side"] == "sell"]
     res.stats.update({
         "Fills": int(len(res.trades)),
         "Sells": int(len(sells)),
-        "Charges": float(res.trades["charges"].sum()),
+        "Charges": float(res.trades["charges"].sum()) + closing,
         "DP charges": float(len(sells) * costs.dp_charge),
         "Avg exposure %": 100 * float(res.exposure.mean()),
     })

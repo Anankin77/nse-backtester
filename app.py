@@ -19,7 +19,7 @@ from plotly.subplots import make_subplots
 from backtester import DELIVERY, STRATEGIES, ZERO, download, run, synthetic
 from backtester.analysis import (PRESETS, RANK_BY, SCAN_STRATEGIES, drop_incomplete_bar, ranked,
                                  signal_row, strategy_table, tournament)
-from backtester.data import stored_status
+from backtester.data import is_index, stored_status
 from backtester.github_file import GitHubError, GitHubFile
 
 ROOT = Path(__file__).resolve().parent
@@ -122,7 +122,8 @@ def sidebar_settings() -> dict:
     c1, c2 = sb.columns(2)
     start = c1.date_input("From", date(2015, 1, 1), min_value=date(2000, 1, 1), max_value=date.today(), key="start")
     end = c2.date_input("To", date.today(), min_value=date(2000, 1, 1), max_value=date.today(), key="end")
-    capital = sb.number_input("Capital (Rs)", 10_000, 100_000_000, 100_000, step=10_000, key="capital")
+    capital = sb.number_input("Capital (Rs)", 1_000, 100_000_000, 100_000, step=1_000, key="capital",
+                              help="Only whole shares are bought. A share that costs more than this is never bought.")
     use_costs = sb.toggle("Zerodha charges and slippage", True, key="use_costs")
     with sb.expander("Stop-loss and position size"):
         stop = st.slider("Stop-loss %", 0, 40, 0, key="stop", help="0 = off. Sell if price falls this far below entry.")
@@ -243,8 +244,10 @@ def backtest():
                 df = prices(company, cfg["start_s"], cfg["end_s"])
             if len(df) < 250:
                 raise ValueError(f"Only {len(df)} trading days of data for {company}. Widen the dates in the sidebar.")
-            res = run(df, STRATEGIES[family](df, **params), cfg["capital"], cfg["costs"], preset.split(" (")[0], **cfg["risk"])
-            bh = run(df, STRATEGIES["buyhold"](df), cfg["capital"], cfg["costs"], "Buy & hold")
+            res = run(df, STRATEGIES[family](df, **params), cfg["capital"], cfg["costs"], preset.split(" (")[0],
+                      whole_shares=not is_index(company), **cfg["risk"])
+            bh = run(df, STRATEGIES["buyhold"](df), cfg["capital"], cfg["costs"], "Buy & hold",
+                     whole_shares=not is_index(company))
             st.session_state["bt"] = dict(df=df, res=res, bh=bh, company=company, preset=preset, fp=fp,
                                           risk_text=cfg["risk_text"])
         except ValueError as e:
@@ -272,6 +275,8 @@ def backtest():
            f"worst fall {abs(d_dd):.1f} points **{'smaller' if d_dd > 0 else 'bigger'}**. "
            f"Invested {s['Time in market %']:.0f}% of the time.")
     (st.success if d_ret > 0 else st.info)(msg)
+    if not s["Trades"] or not b["Trades"]:
+        st.warning("One side never bought anything: a single share may have cost more than your capital.")
 
     st.plotly_chart(backtest_chart(df, res, bh), config=CHART_CONFIG)
 
@@ -449,8 +454,10 @@ def show_competition(r):
         df = r["data"][row["Company"]]
         fam, params = PRESETS[row["Strategy"]]
         kw = {} if fam == "buyhold" else cfg["risk"]
-        res1 = run(df, STRATEGIES[fam](df, **params), cfg["capital"], cfg["costs"], row["Strategy"], **kw)
-        bh = run(df, STRATEGIES["buyhold"](df), cfg["capital"], cfg["costs"], "Buy & hold")
+        res1 = run(df, STRATEGIES[fam](df, **params), cfg["capital"], cfg["costs"], row["Strategy"],
+                   whole_shares=not is_index(row["Company"]), **kw)
+        bh = run(df, STRATEGIES["buyhold"](df), cfg["capital"], cfg["costs"], "Buy & hold",
+                 whole_shares=not is_index(row["Company"]))
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=bh.equity.index, y=bh.equity, name="Buy & hold", line=dict(color=GREY, width=1.2)))
         if fam != "buyhold":
@@ -466,7 +473,8 @@ def show_competition(r):
 
     if r["skipped"]:
         st.caption("Skipped: " + ", ".join(r["skipped"]))
-    st.caption("Survivorship bias: the Nifty 50 list is today's members, so past losers that left the index are missing.")
+    st.caption("Survivorship bias: this page uses today's Nifty 50, so past losers that left the index are missing and every "
+               "result here looks better than reality. On the real past index, no strategy beat holding it (see README).")
 
 
 def today():

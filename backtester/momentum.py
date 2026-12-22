@@ -23,7 +23,8 @@ def month_ends(calendar: pd.DatetimeIndex) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(s.groupby(calendar.to_period("M")).max().to_numpy())
 
 
-def momentum_scores(closes: pd.DataFrame, lookback: str = "6m+12m", skip: int = 1) -> pd.DataFrame:
+def momentum_scores(closes: pd.DataFrame, lookback: str = "6m+12m", skip: int = 1,
+                    allowed: pd.DataFrame | None = None) -> pd.DataFrame:
     """Score per month-end and stock (higher = stronger). NaN = not enough history.
 
     One lookback: the return itself. Two: the average of the two percentile ranks.
@@ -33,6 +34,8 @@ def momentum_scores(closes: pd.DataFrame, lookback: str = "6m+12m", skip: int = 
     parts = []
     for months in LOOKBACKS[lookback]:
         ret = monthly.shift(skip) / monthly.shift(skip + months) - 1
+        if allowed is not None:
+            ret = ret.where(allowed.reindex(index=ends, columns=closes.columns))
         parts.append(ret)
     if len(parts) == 1:
         return parts[0]
@@ -42,14 +45,17 @@ def momentum_scores(closes: pd.DataFrame, lookback: str = "6m+12m", skip: int = 
 
 
 def momentum_targets(closes: pd.DataFrame, index_close: pd.Series, lookback: str = "6m+12m",
-                     top_n: int = 5, skip: int = 1, sma_days: int = 200) -> pd.DataFrame:
+                     top_n: int = 5, skip: int = 1, sma_days: int = 200,
+                     allowed: pd.DataFrame | None = None) -> pd.DataFrame:
     """Target weights at each month-end: 1/top_n for the top N, 0 for the rest.
 
     All zeros when the index is below its `sma_days` average (sma_days=0 turns the filter off).
+    `allowed` (days x stocks, True/False) limits the ranking to stocks that were index
+    members on the decision day. Without it, the test picks from today's winners.
     Pass `momentum_scores(...)` to the portfolio engine as `priority` so that, when
     cash is short, the strongest stock is bought first.
     """
-    scores = momentum_scores(closes, lookback, skip)
+    scores = momentum_scores(closes, lookback, skip, allowed)
     rank = scores.rank(axis=1, ascending=False, method="first")
     weights = (rank <= top_n).astype(float) / top_n
     if sma_days:

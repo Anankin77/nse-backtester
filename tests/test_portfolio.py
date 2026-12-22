@@ -97,10 +97,11 @@ def test_dp_charged_once_per_scrip_per_sell_day():
     assert res.stats["DP charges"] == pytest.approx(2 * 15.34)
 
 
-def test_buying_and_holding_pays_no_dp_charge():
+def test_buying_and_holding_pays_dp_only_when_finally_sold():
     data = {"A": stock([100] * 5)}
     res = run_portfolio(data, targets(data, {0: {"A": 1.0}}), capital=1000, costs=DP_ONLY, max_weight=1.0)
-    assert res.equity.iloc[-1] == pytest.approx(1000) and res.stats["DP charges"] == 0
+    assert res.equity.iloc[-2] == pytest.approx(1000) and res.stats["DP charges"] == 0
+    assert res.equity.iloc[-1] == pytest.approx(1000 - 15.34)
 
 
 def test_dp_charge_hurts_small_accounts_more():

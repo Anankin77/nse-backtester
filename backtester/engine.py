@@ -19,6 +19,14 @@ Sizing (fraction of current equity put into a new trade; the smallest one applie
   risk       : max loss per trade if the stop hits, e.g. 0.01 = 1% of equity.
                Position = risk / stop, so a 1% risk with a 10% stop = 10% of equity.
 Uninvested money sits in cash and earns 0%.
+
+Shares are whole. If the money set aside for a trade can't buy one share, the trade
+is missed. How many shares fit is worked out from the price really paid that day
+(the `Traded` column), not from the adjusted chart price, which later splits and
+dividends make lower. `whole_shares=False` allows fractions (for an index, which
+has no shares to buy).
+
+At the end, anything still held is valued after the cost of selling it.
 """
 from __future__ import annotations
 
@@ -44,7 +52,8 @@ class Result:
 def run(df: pd.DataFrame, signal: pd.Series, capital: float = 100_000,
         costs: CostModel = DELIVERY, name: str = "strategy",
         stop: float | None = None, trailing: bool = False,
-        size: float = 1.0, vol_target: float | None = None, risk: float | None = None) -> Result:
+        size: float = 1.0, vol_target: float | None = None, risk: float | None = None,
+        whole_shares: bool = True) -> Result:
     if risk is not None and not stop:
         raise ValueError("risk sizing needs a stop-loss (risk / stop decides the position size)")
     if not 0 < size <= 1:
@@ -53,6 +62,7 @@ def run(df: pd.DataFrame, signal: pd.Series, capital: float = 100_000,
     sig = signal.reindex(df.index).fillna(0).clip(0, 1).round().to_numpy()
     o, h, l, c = (df[k].to_numpy(dtype=float) for k in ("Open", "High", "Low", "Close"))
     vol20 = (df["Close"].pct_change().rolling(20).std() * np.sqrt(252)).to_numpy()
+    one = share_units(df)       # chart units in one real share, each day
     n = len(df)
 
     cash, shares = float(capital), 0.0
@@ -84,9 +94,16 @@ def run(df: pd.DataFrame, signal: pd.Series, capital: float = 100_000,
             if risk is not None:
                 frac = min(frac, risk / stop)
             value = frac * cash
-            shares = value / (o[i] * (1 + costs.buy))
-            cash -= shares * o[i] * (1 + costs.buy)
-            entry_i, entry_px, peak = i, o[i], o[i]
+            if whole_shares:
+                units = costs.affordable(value, o[i] * one[i]) * one[i]
+            else:
+                units = value / (o[i] * (1 + costs.buy))
+            if units > 0:
+                shares = units
+                cash -= costs.buy_cost(shares * o[i]) if whole_shares else value
+                entry_i, entry_px, peak = i, o[i], o[i]
+            else:
+                blocked = True   # can't afford one share: this trade is missed
 
         if shares > 0 and stop:
             level = (peak if trailing else entry_px) * (1 - stop)
@@ -102,8 +119,9 @@ def run(df: pd.DataFrame, signal: pd.Series, capital: float = 100_000,
         equity[i] = cash + shares * c[i]
         exposure[i] = shares * c[i] / equity[i] if equity[i] > 0 else 0.0
 
-    if shares > 0:  # still holding at the end: mark to last close, don't charge a sale
-        trades.append(_trade(df.index, entry_i, n - 1, entry_px, c[-1], costs, "still open"))
+    if shares > 0:  # still holding at the end: value it after the cost of selling
+        equity[-1] = cash + costs.sell_proceeds(shares * c[-1])
+        trades.append(_trade(df.index, entry_i, n - 1, entry_px, c[-1], costs, "still open", shares))
 
     eq = pd.Series(equity, index=df.index)
     rets = eq.pct_change()
@@ -117,10 +135,17 @@ def run(df: pd.DataFrame, signal: pd.Series, capital: float = 100_000,
     return res
 
 
-def _trade(index, i_in, i_out, px_in, px_out, costs, reason, shares=None):
-    # shares is given for real sales, which also pay the flat DP charge
-    dp = costs.dp_charge / shares if shares else 0.0
-    net = (px_out * (1 - costs.sell) - dp) / (px_in * (1 + costs.buy)) - 1
+def share_units(df: pd.DataFrame) -> np.ndarray:
+    """Chart units that made up one real share on each day: price really paid / adjusted price.
+    1 everywhere when the data has no `Traded` column."""
+    if "Traded" not in df:
+        return np.ones(len(df))
+    r = (df["Traded"] / df["Close"]).to_numpy(dtype=float)
+    return np.where(np.isfinite(r) & (r > 0), r, 1.0)
+
+
+def _trade(index, i_in, i_out, px_in, px_out, costs, reason, shares):
+    net = costs.sell_proceeds(shares * px_out) / costs.buy_cost(shares * px_in) - 1
     d_in, d_out = index[i_in].date(), index[i_out].date()
     return {
         "entry_date": d_in,

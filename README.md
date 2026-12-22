@@ -48,7 +48,7 @@ The same app can run on Streamlit Community Cloud (free), private to you.
 
 How it fits together:
 
-1. **Prices.** A GitHub Actions job (`.github/workflows/prices.yml`) downloads every stock in `watchlist.txt` and `nifty50.txt` from Yahoo at 4:37 pm and 6:37 pm IST on weekdays, and saves them in `prices/`. The app reads `prices/`, so it never has to reach Yahoo itself.
+1. **Prices.** A GitHub Actions job (`.github/workflows/prices.yml`) downloads every stock in `watchlist.txt` and `nifty50.txt`, every former Nifty 50 member since 2012 and the `NIFTYBEES` ETF from Yahoo at 4:37 pm and 6:37 pm IST on weekdays, and saves them in `prices/`. The app reads `prices/`, so it never has to reach Yahoo itself.
 2. **App.** Streamlit Cloud runs `app.py` from this repo and updates itself whenever the repo changes, including after each day's prices.
 3. **Paper log.** Saved in a separate private repo (`nse-paper-log`), so it survives app restarts and is the same on every device. This repo stays code and prices only.
 
@@ -104,6 +104,7 @@ The token can only touch that one repo, and only lives in the app's secret setti
 | `python run.py test TCS --strategy sma --stop 8 --risk 1` | Risk 1% of equity per trade with an 8% stop |
 | `python run.py today` | Today's buy/sell signals for your watchlist, for paper trading |
 | `python run.py update` | Refresh `prices/` from Yahoo. GitHub does this daily; you shouldn't need it |
+| `python run.py strategies` | Every single-stock strategy vs holding the Nifty, on real past index members, with ₹4,000 (see below) |
 | `python run.py walkforward` | Momentum portfolio vs holding the Nifty, out-of-sample, at ₹4,000 and ₹1,00,000 (see below) |
 
 **New to this? Start with the [learning path](docs/LEARNING.md).**
@@ -128,44 +129,70 @@ If you combine sizing options, the smallest position wins. After a stop-out, the
 
 New columns: **Avg exposure %** (how much of your money was actually in the market on average), and **Stops hit**. The trade log shows each exit's reason: `signal`, `stop`, `stop (gap)` or `still open`.
 
-## Portfolio mode and the walk-forward test
+## Does anything beat just holding the Nifty 50?
+
+**No.** Not one timing strategy here beats a Nifty 50 index ETF with ₹4,000, on data it was never fitted to.
 
 ```bash
-python run.py walkforward
+python run.py strategies     # the 7 presets, plus 3 re-fitted every year (about 15 minutes; --fixed-only: 15 seconds)
+python run.py walkforward    # monthly momentum portfolio
 ```
 
-One command answers: **does a strategy beat simply holding the Nifty 50, on data it never saw, with small money?**
+₹4,000, whole shares, January 2017 to 18 December 2026, after charges:
+
+| Strategy | Yearly return before the audit | After | Accounts that beat the index |
+|---|---|---|---|
+| **Buy & hold the index** (before: `^NSEI`; after: `NIFTYBEES`) | **12.4%** | **12.0%** | |
+| SMA 50/200 | 12.3% | 5.9% | 6 of 77 |
+| SMA 20/50 | 10.9% | 5.1% | 7 of 77 |
+| RSI 14, 30/70 | 7.5% | 5.0% | 9 of 77 |
+| RSI 7, 20/80 | 7.4% | 4.5% | 8 of 77 |
+| Breakout 55/20 | 6.1% | 2.1% | 5 of 77 |
+| Breakout 20/10 | 6.0% | 2.4% | 5 of 77 |
+| SMA, re-fitted yearly | 11.7% | 5.8% | 9 of 77 |
+| RSI, re-fitted yearly | 9.1% | 4.8% | 10 of 77 |
+| Breakout, re-fitted yearly | 10.4% | 4.5% | 4 of 77 |
+| Monthly momentum portfolio | 10.4% | 5.1% | won 1 year of 10 |
+| *Holding single stocks (no timing)* | *22.6%* | *12.5%* | *30 of 77* |
+
+Single-stock rows: one account per stock for as long as it was in the index, averaged daily. "Holding single stocks"
+edges past the ETF only as an average of 77 accounts (about ₹3 lakh in all); the middle account ended 7% behind.
+
+How it is tested:
 
 | Part | How it works |
 |---|---|
-| Portfolio (`backtester/portfolio.py`) | One cash pool across many stocks. Whole shares only. Per-stock limit (`--max-weight`, default 40%) and total limit (`--max-exposure`, default 100%). Sells first, then buys, strongest stock first |
-| Strategy (`backtester/momentum.py`) | Each month-end, rank `nifty50.txt` by past 6- and/or 12-month return, skipping the latest month. Hold the top N in equal amounts. All cash while `^NSEI` is below its 200-day average |
-| Walk-forward (`backtester/walkforward.py`) | Train on 5 years (pick lookback 6m / 12m / both and N = 3 / 5 / 10 by CAGR), test on the next year, roll forward. Train from 2012, so test years are 2017 onward. Each test year starts fresh with the stated capital |
-| Costs | Zerodha delivery charges, slippage, and ₹15.34 DP charge per stock per day it is sold |
+| Universe (`backtester/members.py`) | The Nifty 50 as it was on each day, rebuilt from `index_changes.csv`, including companies later dropped |
+| Settings | Fixed presets, never fitted; or picked each January on the previous 5 years only |
+| Money (`backtester/engine.py`, `portfolio.py`) | One continuous account. Whole shares at the price really paid that day. The final value is after selling |
+| Benchmark | `NIFTYBEES`, whole units, ETF charges. It includes dividends; `^NSEI` doesn't, and can't be bought |
+| Momentum (`backtester/momentum.py`) | Each month-end, rank members by past 6/12-month return, skipping the latest month. Hold the top N. All cash while `^NSEI` is below its 200-day average |
 
-Options: `--capital 4000 100000`, `--first-year 2012`, `--train-years 5`, `--list nifty50`, `--no-costs`.
+### What the December 2026 audit found
 
-### Result (prices to 2026-11-09, test years 2017 to 2026)
+Each has a test in `tests/test_audit.py` that failed before the fix.
 
-| | CAGR | Worst fall | Sharpe |
-|---|---|---|---|
-| Momentum, ₹4,000 | 11.9% | -37% | 0.36 |
-| Momentum, ₹1,00,000 | 16.7% | -28% | 0.58 |
-| Buy & hold `^NSEI` | 12.3% | -38% | 0.39 |
-| Same 50 stocks, just held (control) | 22.6% | -38% | 0.92 |
+| Bug | Effect |
+|---|---|
+| Survivorship bias: tested on today's Nifty 50 | The largest by far. With every other fix in place, momentum makes 19.3% a year on today's list and 5.1% on the real past lists |
+| Fake crashes: Trent's 2026 bonus, the Tata Motors (2025) and Adani Enterprises (2015) demergers | 33–40% "losses" nobody had |
+| Fractional shares, and shares counted at split-adjusted prices | Bought shares ₹4,000 couldn't buy. This also leaked the future: a later split made past shares look cheaper |
+| Benchmark without dividends | Index understated by about 1.2% a year |
+| Free exits: nothing paid on the final sale, nor on each 31 December in the walk-forward | Costs too low |
+| STT not rounded to whole rupees | Small |
+| Fills on holidays, from Yahoo's copied bars | Rare |
+| CAGR counted 252 trading days a year (India has about 246) | Every CAGR slightly too high |
+| Sortino formula; `optimize` started its test period without warm-up | Wrong Sortino; strategies sat in cash at first |
 
-**Verdict: no honest evidence that it beats the index.**
+Look-ahead bias in the signals: tried to prove it, couldn't. Removing or rewriting the future never changes a past signal or fill.
 
-- **₹4,000: does not beat the index.** Trading costs eat about 5% of capital a year (the flat DP charge is 0.4% of the account per sale), and whole shares leave much of the money idle.
-- **₹1,00,000: not proven.** It is 4.4 points a year ahead of `^NSEI` on paper, but it won only 5 of 10 test years, and simply holding the same 50 stocks did 5.9 points better than the strategy. The list is today's index, chosen with hindsight, and that hindsight alone is worth about 10 points a year here. The strategy adds nothing on top of it.
+What is still imperfect:
 
-What the result still leaves out, all in the strategy's favour or the index's disfavour as noted:
-
-- **Survivorship bias** (above): the biggest problem. A fair test needs the index's members as they were each year.
-- `^NSEI` excludes dividends (about 1.2% a year); stock prices include them. The report shows the edge after this.
-- Whole shares are sized on adjusted prices, which are lower than what a share really cost before a split or bonus.
-- No capital-gains tax. Monthly selling pays 20% short-term tax every year; holding the index defers it.
-- The index is treated as buyable in any amount with no fund fee.
+- HDFC Ltd (merged 2023) is missing: Yahoo has no prices for it.
+- For companies that later spun off a business (Reliance, ITC, ...) the "price really paid" is up to ~10% too low.
+- Dividends count as reinvested at no cost. Today's charges are applied to every year.
+- No capital-gains tax. Below the basic exemption limit it is zero; above it, short-term gains are taxed at 20%.
+- A new demerger or badly dated bonus: the price job refuses the bad data, keeps the old copy and names the stock. Add it to `UNADJUSTED` in `backtester/data.py`.
 
 ## Strategies
 
@@ -193,15 +220,16 @@ Add your own in `backtester/strategies.py`: write a function that returns 1 (inv
 ## How it stays honest
 
 1. **No look-ahead bias.** A signal decided at today's close is filled at tomorrow's open. The strategy never sees the future.
-2. **Real costs.** Zerodha delivery rates (checked Oct 2026): STT 0.1% each side, exchange + SEBI fees, stamp duty on buys, GST, plus 0.05% slippage per side (`backtester/costs.py`), and the flat DP charge (₹15.34 per stock per day it is sold). Capital-gains tax is not included, so frequent traders look better than reality.
+2. **Real costs.** Zerodha delivery rates (checked 22 Dec 2026): STT 0.1% each side in whole rupees, exchange + SEBI fees, stamp duty on buys, GST, plus 0.05% slippage per side (`backtester/costs.py`), and the flat DP charge (₹15.34 per stock per day it is sold). Capital-gains tax is not included, so frequent traders look better than reality.
 3. **Overfitting check.** `optimize` tunes on old data and reports performance on newer, unseen data. If the test result collapses, the "best" settings were luck.
 4. **Conservative stops.** Gaps fill at the open, not the stop price. Trailing stops trail closes, not intraday highs, because daily data can't tell whether the high came before the low.
-5. **Tested.** 57 `pytest` checks cover the timing rule, costs, stop fills (normal, gap, trailing, re-entry), each sizing method, trade-by-trade returns reconciling with the equity curve, the competition, whole-share portfolio fills, DP charges, rebalancing, momentum ranking, the walk-forward windows, the price job (a bad download never replaces saved prices) and the paper log's private repo (saving from two devices is caught, not overwritten).
+5. **Whole shares only**, at the price a share really cost that day. If one share costs more than your capital, it is never bought.
+6. **Tested.** 91 `pytest` checks, including one for every bug the December 2026 audit found.
 
 ## Limits (read before trading real money)
 
 - Long-only. `test`, `compare` and `scan` trade one stock at a time; only `walkforward` runs a combined portfolio.
-- **Survivorship bias:** `nifty50.txt` holds today's members, so stocks that crashed out of the index are missing and results look better than reality.
+- **Survivorship bias:** the app's Compete page, `scan` and `compare` use today's Nifty 50, so their results look better than reality. Only `strategies` and `walkforward` use the real past index.
 - Daily data only, so no intraday strategies. Saved prices refresh once a day, after the close.
 - Cash earns 0% while out of the market (in reality you'd park it in a liquid fund).
 - Yahoo data is free but occasionally has gaps or bad ticks.
@@ -224,16 +252,17 @@ backtester/
   portfolio.py           portfolio simulation (shared cash, whole shares, limits)
   momentum.py            monthly momentum ranking + market filter
   walkforward.py         rolling train/test windows, report, verdict
+  members.py             who was in the Nifty 50 on any day
   engine.py              the simulation (timing, costs, trade log)
   costs.py               Indian delivery charges
   metrics.py             CAGR, Sharpe, drawdown, ...
   plotting.py            charts
 tests/                   pytest suite
 watchlist.txt            your stocks for scan / today
+index_changes.csv        every Nifty 50 replacement since 2012
 nifty50.txt              Nifty 50 members (after the Sep 30, 2026 rebalance)
 docs/LEARNING.md         learning path
 ```
 
 ## Possible next steps
 
-- Survivorship-bias-free data (include stocks that left the Nifty)
