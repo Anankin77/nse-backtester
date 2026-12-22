@@ -1,21 +1,24 @@
-name: Audit history
+name: Audit price job
 on:
   push:
     branches: [audit]
-    paths: ["tools/fetch_history.py"]
+    paths: [".github/workflows/history.yml"]
 permissions:
   contents: write
 jobs:
-  fetch:
+  update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install -q pandas yfinance
-      - run: python tools/fetch_history.py
-      - run: |
+      - run: pip install -q "pandas>=2.0" "numpy>=1.24" "yfinance>=0.2.40" pytest plotly matplotlib requests
+      - run: python -m backtester.update | tee update.log
+      - run: python -m pytest -q 2>&1 | tee test.log
+        if: always()
+      - if: always()
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add history && git commit -q -m "Audit: unadjusted history" && git push -q origin HEAD:audit
+          git add prices update.log test.log && git commit -q -m "Audit: live run of the price job" && git push -q origin HEAD:audit

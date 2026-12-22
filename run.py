@@ -10,6 +10,7 @@ Examples
   python run.py today                   # today's signals, for paper trading
   python run.py update                  # refresh the saved prices in prices/
   python run.py walkforward             # momentum portfolio vs holding the Nifty, out-of-sample
+  python run.py strategies              # every single-stock strategy vs holding the Nifty
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from pathlib import Path
 import pandas as pd
 
 from backtester import DELIVERY, ZERO, STRATEGIES, download, load_csv, run, synthetic, table
+from backtester.data import is_index
 from backtester.analysis import drop_incomplete_bar, signal_row, stock_row, summary
 from backtester.plotting import report
 
@@ -76,13 +78,15 @@ def risk_label(args) -> str:
     return ", ".join(parts)
 
 
-def backtest(df, strategy, params, args, label=None):
-    sig = STRATEGIES[strategy](df, **params)
+def backtest(df, strategy, params, args, label=None, history=None):
+    """`history`: longer price history to compute the signal on, so a test period starts warmed up."""
+    sig = STRATEGIES[strategy](df if history is None else history, **params).loc[df.index]
     name = label or (strategy + (" " + ",".join(f"{k}={v}" for k, v in params.items()) if params else ""))
     extra = {} if strategy == "buyhold" else risk_kwargs(args)
     if extra and risk_label(args) and not label:
         name += f" [{risk_label(args)}]"
-    return run(df, sig, capital=args.capital, costs=ZERO if args.no_costs else DELIVERY, name=name, **extra)
+    return run(df, sig, capital=args.capital, costs=ZERO if args.no_costs else DELIVERY, name=name,
+               whole_shares=not is_index(args.source), **extra)
 
 
 def cmd_test(args):
@@ -132,7 +136,7 @@ def cmd_optimize(args):
 
     best = {k: ranked.iloc[0][k] for k in keys}
     best = {k: int(v) if float(v).is_integer() else float(v) for k, v in best.items()}
-    res = backtest(test, args.strategy, best, args)
+    res = backtest(test, args.strategy, best, args, history=df)   # looks back only: no peeking
     bh = backtest(test, "buyhold", {}, args, label="Buy & hold")
     print(f"\nTEST {test.index[0].date()} -> {test.index[-1].date()} (data the optimizer never saw):")
     show(test, [res, bh], args, f"{args.source.upper()} - best train settings on test period")
@@ -214,9 +218,13 @@ def cmd_walkforward(args):
     """Monthly momentum portfolio, walk-forward, against buying and holding the index."""
     from backtester import walkforward as wf
 
+    from backtester.members import ever_members, membership
+
     index_df = download(args.index, "2000-01-01", args.end)
+    etf = download(wf.BENCHMARK, "2010-01-01", args.end)
+    past = not args.tickers and args.list == "nifty50"      # the index as it was on each day
     data, skipped = {}, []
-    for tk in watchlist(args.tickers, args.list):
+    for tk in ever_members() if past else watchlist(args.tickers, args.list):
         try:
             data[tk.upper()] = download(tk, "2000-01-01", args.end)
         except ValueError:
@@ -225,7 +233,10 @@ def cmd_walkforward(args):
         raise ValueError("need at least 10 stocks with prices")
     costs = ZERO if args.no_costs else DELIVERY
 
-    print(f"Monthly momentum on {len(data)} stocks ({args.list}.txt) vs buy & hold {args.index}")
+    allowed = membership(index_df.index, data) if past else None
+    print(f"Monthly momentum vs buy & hold {wf.BENCHMARK} (Nifty 50 ETF). Universe: "
+          + ("the Nifty 50 as it was on each day" if past
+             else f"{len(data)} stocks picked TODAY, so expect survivorship bias"))
     print(f"Rule: rank by past 6/12-month return (skip latest month), hold top N equal weight, whole shares,")
     print(f"      all cash when {args.index} is below its 200-day average. Rebalanced at each month's first open.")
     print(f"Walk-forward: train {args.train_years} years (pick lookback and N by CAGR), test the next year, "
@@ -238,7 +249,7 @@ def cmd_walkforward(args):
     results = []
     for capital in args.capital:
         r = wf.walk_forward(data, index_df, capital, args.first_year, args.train_years, costs,
-                            args.max_weight / 100, args.max_exposure / 100)
+                            args.max_weight / 100, args.max_exposure / 100, benchmark_df=etf, allowed=allowed)
         results.append(r)
         print("\n" + "=" * 100)
         print(wf.report(r))
@@ -258,6 +269,55 @@ def cmd_walkforward(args):
     for r in results:
         r.windows.round(2).to_csv(OUT / f"walkforward_{int(r.capital)}.csv", index=False)
     print(f"\nWindow tables saved to {OUT}")
+
+
+def cmd_strategies(args):
+    """Every single-stock strategy, on every Nifty 50 member of the time, against the index ETF."""
+    from backtester import walkforward as wf
+    from backtester.analysis import PRESETS
+    from backtester.costs import ETF
+    from backtester.members import ever_members
+
+    end = pd.Timestamp(args.end) if args.end else None
+    etf = download(wf.BENCHMARK, "2010-01-01", args.end)
+    data = {tk: download(tk, "2005-01-01", args.end) for tk in ever_members()}
+    first, last = f"{args.first_test_year}-01-01", min(end or etf.index[-1], etf.index[-1])
+    spells = wf.member_spells(first, last)
+    years = range(args.first_test_year, last.year + 1)
+    defaults = {"sma": {"fast": 50, "slow": 200}, "rsi": {}, "breakout": {}}
+
+    entries = {n: (lambda t, df, s=s, p=p: STRATEGIES[s](df, **p)) for n, (s, p) in PRESETS.items()}
+    if not args.fixed_only:
+        for s in GRIDS:
+            entries[f"{s.upper()} re-fitted yearly"] = lambda t, df, s=s: wf.fitted_signal(
+                df, s, GRIDS[s], years, 5, args.capital, DELIVERY, defaults[s])
+
+    rows, accounts = [], []
+    e = etf.loc[etf.index[max(etf.index.searchsorted(pd.Timestamp(first)) - 1, 0)]:]
+    ref = run(e, STRATEGIES["buyhold"](e), args.capital, ETF, wf.BENCHMARK)
+    for name, signal in entries.items():
+        acc, rets = wf.single_stock_test(data, etf, signal, spells, args.capital)
+        g = wf._growth_stats(rets)
+        on_etf = run(e, signal(wf.BENCHMARK, etf).loc[e.index], args.capital, ETF, name).stats
+        rows.append({"Strategy": name, "Avg account CAGR %": g["CAGR %"], "MaxDD %": g["Max drawdown %"],
+                     "Sharpe": g["Sharpe"], "Accounts": len(acc), "Beat index": int((acc["Final Rs"] > acc["Index Rs"]).sum()),
+                     "Never bought": int(acc["Never bought"].sum()),
+                     "Median vs index %": 100 * (acc["Final Rs"] / acc["Index Rs"] - 1).median(),
+                     "On the ETF itself: CAGR %": on_etf["CAGR %"]})
+        accounts.append(acc.assign(Strategy=name))
+        print(f"  {name} done", flush=True)
+    s = ref.stats
+    out = pd.DataFrame(rows).set_index("Strategy")
+    print(f"\nRs {args.capital:,.0f} per account, whole shares, real index members, {e.index[0].date()} -> {last.date()}\n")
+    print(out.round(2).to_string())
+    print(f"\nBuy & hold {wf.BENCHMARK}: CAGR {s['CAGR %']:.2f}%  max drawdown {s['Max drawdown %']:.1f}%  Sharpe {s['Sharpe']:.2f}"
+          f"  Rs {args.capital:,.0f} -> Rs {s['Final value']:,.0f}")
+    print("Avg account: the mean daily return of all accounts open that day. Fixed settings were never fitted to this data.")
+    winners = [n for n in out.index if out.loc[n, "Avg account CAGR %"] > s["CAGR %"]]
+    print("Ahead of the index: " + (", ".join(winners) if winners else "NONE"))
+    OUT.mkdir(exist_ok=True)
+    out.to_csv(OUT / "strategies.csv")
+    pd.concat(accounts).to_csv(OUT / "strategies_accounts.csv", index=False)
 
 
 def show(df, results, args, title):
@@ -340,6 +400,13 @@ def main():
     w.add_argument("--end", default=None)
     w.add_argument("--no-costs", action="store_true")
     w.set_defaults(func=cmd_walkforward)
+
+    st = sub.add_parser("strategies", help="every single-stock strategy vs the index, on real past index members")
+    st.add_argument("--capital", type=float, default=4_000)
+    st.add_argument("--first-test-year", type=int, default=2017)
+    st.add_argument("--fixed-only", action="store_true", help="skip the yearly re-fitting (much faster)")
+    st.add_argument("--end", default=None)
+    st.set_defaults(func=cmd_strategies)
 
     args = p.parse_args()
     try:

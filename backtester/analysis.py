@@ -4,7 +4,9 @@ from __future__ import annotations
 import pandas as pd
 
 from .costs import DELIVERY, CostModel
+from .data import is_index
 from .engine import run
+from .metrics import years_between
 from .strategies import STRATEGIES
 
 SCAN_STRATEGIES = [s for s in STRATEGIES if s != "buyhold"]
@@ -15,11 +17,12 @@ MARKET_CLOSE = (15, 45)  # NSE closes 15:30; wait a little for the final bar to 
 def stock_row(ticker: str, df: pd.DataFrame, capital: float = 100_000,
               costs: CostModel = DELIVERY, **risk) -> dict:
     """One scan row: every strategy's CAGR and max drawdown next to buy & hold."""
-    row = {"Stock": ticker.upper(), "Years": round(len(df) / 252, 1)}
-    bh = run(df, STRATEGIES["buyhold"](df), capital, costs, "Buy & hold").stats
+    row = {"Stock": ticker.upper(), "Years": round(years_between(df.index), 1)}
+    whole = not is_index(ticker)
+    bh = run(df, STRATEGIES["buyhold"](df), capital, costs, "Buy & hold", whole_shares=whole).stats
     row["B&H CAGR"], row["B&H MaxDD"] = bh["CAGR %"], bh["Max drawdown %"]
     for s in SCAN_STRATEGIES:
-        st = run(df, STRATEGIES[s](df), capital, costs, s, **risk).stats
+        st = run(df, STRATEGIES[s](df), capital, costs, s, whole_shares=whole, **risk).stats
         row[f"{s} CAGR"], row[f"{s} MaxDD"] = st["CAGR %"], st["Max drawdown %"]
     best = max(SCAN_STRATEGIES, key=lambda s: row[f"{s} CAGR"])
     row["Beat B&H?"] = f"yes ({best})" if row[f"{best} CAGR"] > row["B&H CAGR"] else "no"
@@ -83,17 +86,18 @@ def tournament(data: dict[str, pd.DataFrame], entries: dict[str, tuple[str, dict
     """
     rows = []
     for tk, df in data.items():
+        whole = not is_index(tk)
         if split is None:
             periods = {"all": df}
         else:
             periods = {"old": df.loc[: split - pd.Timedelta(days=1)], "new": df.loc[split:]}
-        hold = {p: run(d, STRATEGIES["buyhold"](d), capital, costs).stats["CAGR %"] for p, d in periods.items()}
+        hold = {p: run(d, STRATEGIES["buyhold"](d), capital, costs, whole_shares=whole).stats["CAGR %"] for p, d in periods.items()}
         for name, (strat, params) in entries.items():
             sig = STRATEGIES[strat](df, **params)
             kw = {} if strat == "buyhold" else (risk or {})
             row = {"Company": tk.upper(), "Strategy": name}
             for p, d in periods.items():
-                stats = run(d, sig.loc[d.index], capital, costs, name, **kw).stats
+                stats = run(d, sig.loc[d.index], capital, costs, name, whole_shares=whole, **kw).stats
                 for k in _KEYS:
                     row[f"{k} [{p}]"] = stats[k]
                 row[f"Edge [{p}]"] = stats["CAGR %"] - hold[p]

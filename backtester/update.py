@@ -11,7 +11,8 @@ import time
 import pandas as pd
 
 from .analysis import IST, drop_incomplete_bar
-from .data import PRICES_DIR, download, load_stored, stored_file, stored_status
+from .data import PRICES_DIR, download, fake_jumps, load_stored, stored_file, stored_status
+from .members import ever_members
 
 START = "2000-01-01"   # the web app's earliest date
 KEEP_SHARE = 0.95      # refuse a download that is much shorter than what is already saved
@@ -52,6 +53,9 @@ def update_prices(tickers: list[str], now: pd.Timestamp | None = None, fetcher=f
             new, _ = drop_incomplete_bar(fetcher(tk), now)
             if new.empty:
                 raise ValueError("no data")
+            if jumps := fake_jumps(new):
+                raise ValueError(f"looks like an unadjusted split, bonus or demerger on {', '.join(jumps)}; "
+                                 "kept the saved copy. Add it to UNADJUSTED in backtester/data.py")
             old = load_stored(tk)
             if old is not None and (len(new) < KEEP_SHARE * len(old) or new.index[-1] < old.index[-1]):
                 raise ValueError(f"Yahoo sent {len(new)} days up to {new.index[-1].date()}, "
@@ -81,14 +85,15 @@ def update_prices(tickers: list[str], now: pd.Timestamp | None = None, fetcher=f
 
 
 def saved_tickers() -> list[str]:
-    """Every ticker in watchlist.txt and nifty50.txt, without repeats."""
+    """Every ticker in watchlist.txt and nifty50.txt, the index ETF, and every former Nifty member
+    (the walk-forward test needs the ones that were dropped), without repeats."""
     names = []
     for list_name in ("watchlist", "nifty50"):
         path = PRICES_DIR.parent / f"{list_name}.txt"
         if path.exists():
             names += [ln.strip().upper() for ln in path.read_text().splitlines()
                       if ln.strip() and not ln.startswith("#")]
-    return list(dict.fromkeys(names))
+    return list(dict.fromkeys(names + ["NIFTYBEES"] + ever_members()))
 
 
 def main(tickers: list[str] | None = None) -> int:

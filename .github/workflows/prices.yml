@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [".github/workflows/prices.yml", "backtester/update.py", "watchlist.txt", "nifty50.txt"]
+    paths: [".github/workflows/prices.yml", "backtester/update.py", "watchlist.txt", "nifty50.txt", "index_changes.csv"]
 
 permissions:
   contents: write

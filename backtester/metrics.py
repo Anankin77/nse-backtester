@@ -8,6 +8,14 @@ TRADING_DAYS = 252
 RISK_FREE = 0.065  # ~Indian 91-day T-bill yield; an assumption, change if needed
 
 
+def years_between(index: pd.DatetimeIndex) -> float:
+    """Calendar years covered. India has ~246 trading days a year, so days / 252 would
+    make every period look shorter, and every CAGR higher, than it really was."""
+    if len(index) < 2:
+        return 1 / 365.25
+    return max((index[-1] - index[0]).days / 365.25, 1 / 365.25)
+
+
 def max_drawdown(equity: pd.Series) -> float:
     """Worst peak-to-trough fall, as a negative fraction."""
     return float((equity / equity.cummax() - 1).min())
@@ -15,15 +23,16 @@ def max_drawdown(equity: pd.Series) -> float:
 
 def summarize(equity: pd.Series, returns: pd.Series, position: pd.Series, trades: pd.DataFrame,
               risk_free: float = RISK_FREE) -> dict:
-    years = max(len(equity) / TRADING_DAYS, 1e-9)
+    years = years_between(equity.index)
     start_value = equity.iloc[0] / (1 + returns.iloc[0])  # capital before day 1
     total = equity.iloc[-1] / start_value - 1
     cagr = (1 + total) ** (1 / years) - 1
     vol = returns.std() * np.sqrt(TRADING_DAYS)
     excess = returns - risk_free / TRADING_DAYS
     sharpe = excess.mean() / returns.std() * np.sqrt(TRADING_DAYS) if returns.std() > 0 else 0.0
-    downside = returns[returns < 0].std() * np.sqrt(TRADING_DAYS)
-    sortino = (returns.mean() * TRADING_DAYS - risk_free) / downside if downside > 0 else 0.0
+    # Sortino: typical size of the shortfall below the risk-free rate (all days count, good days as 0)
+    downside = np.sqrt((excess.clip(upper=0) ** 2).mean()) * np.sqrt(TRADING_DAYS)
+    sortino = excess.mean() * TRADING_DAYS / downside if downside > 0 else 0.0
     mdd = max_drawdown(equity)
     closed = trades[~trades["still_open"]] if len(trades) else trades
     wins = (closed["return_pct"] > 0).sum() if len(closed) else 0
